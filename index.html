@@ -1078,9 +1078,6 @@ function columnView(){
   const f=filmById[colId];
   if(!f)return`<section><button class="ghost back" onclick="go('home')">← ARCHIVE</button><p class="m" style="margin-top:30px">영화를 찾을 수 없습니다.</p></section>`;
   const th=THEMES[f.theme]?f.theme:'mono',T=THEMES[th];
-  const rv=REVIEWS.filter(r=>r.film_id===f.id).sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
-  const avg=rv.length?rv.reduce((s,r)=>s+ +r.rating,0)/rv.length:0;
-  const dist=[5,4,3,2,1].map(n=>[n,rv.filter(r=>+r.rating===n).length]);
   const stills=stillMarkup(f);
   const period=f.grp!=null?CRITICS_PERIODS[f.grp].replace(/ /g,''):'';
   const dossier=[['Director',f.d],['Year',f.y],['Country',f.c],['Genre',f.g],
@@ -1099,39 +1096,58 @@ function columnView(){
     ${orn}
     <button class="ghost ai-view-posts" onclick="aiOpenPosts()">VIEW AFTERIMAGES ↗ · ${POSTS.filter(p=>aiFilm(p)?.id===f.id).length}</button>
     <button class="ghost ai-view-posts" onclick="gsWrite()">+ LEAVE YOUR AFTERIMAGE</button>
-    <div class="col-score">
-      <div><div class="sub" style="margin-bottom:12px">${T.scoreL}</div><div class="avg">${rv.length?avg.toFixed(1):'—'}</div><div style="margin-top:10px">${starsHTML(avg,16,glyph)}</div><div class="m" style="margin-top:6px">평론 ${rv.length}개</div></div>
-      <div class="dist">${dist.map(([n,c])=>`<div><span>${n}</span><span class="track"><i style="width:${rv.length?c/rv.length*100:0}%"></i></span><span>${c}</span></div>`).join('')}</div>
-    </div>
-    <form class="col-form" onsubmit="saveReview(event)">
+    <div id="rv-score" class="col-score"></div>
+    <form class="col-form" id="rv-form" onsubmit="saveReview(event)">
       <div class="sub">${T.form}</div>
       <div class="row2">
         <div class="field"><label for="rv-name">이름</label><input id="rv-name" maxlength="30" placeholder="이름 또는 필명"></div>
         <div class="field"><label id="rv-rate-l">별점</label><div class="rate-in" role="radiogroup" aria-labelledby="rv-rate-l">${[1,2,3,4,5].map(n=>`<button type="button" role="radio" aria-checked="false" aria-label="${n}점" data-n="${n}" onclick="setRating(${n})" onmouseenter="previewRating(${n})" onmouseleave="previewRating(0)">${glyph}</button>`).join('')}<span class="rv-val" id="rv-val">별점을 선택하세요</span></div></div>
       </div>
       <div class="field"><label for="rv-body">평론</label><textarea id="rv-body" rows="5" maxlength="2000" placeholder="이 영화에 대해 남기고 싶은 이야기"></textarea></div>
-      <button type="submit">${T.submit}</button><div class="msg" id="rv-msg">${DEMO||f.temp||f.localOnly?'이 평론은 이 브라우저에만 저장됩니다.':''}</div>
+      <div class="field"><label for="rv-password">비밀번호</label><input id="rv-password" type="password" minlength="6" maxlength="128" autocomplete="new-password" placeholder="수정·삭제용 비밀번호 (6자 이상)" required></div>
+      <button type="submit">${T.submit}</button> <button type="button" class="ghost" id="rv-cancel" hidden onclick="cancelReviewEdit()">수정 취소</button><div class="msg" id="rv-msg">등록된 평론은 모든 관객과 공유됩니다.</div>
     </form>
-    ${orn}
-    <div class="sub">${T.rv} · ${rv.length}</div>
-    <ol class="rv-list">${rv.length?rv.map(r=>`<li class="rv"><div class="rv-head"><span class="rv-name">${esc(r.author_name)}</span>${starsHTML(+r.rating,15,glyph)}<span class="m">${fmtDate(r.created_at)}</span>${r.local?'<span class="rv-local">이 브라우저에만 저장됨</span>':''}</div><p class="rv-body">${esc(r.body)}</p></li>`).join(''):`<li class="rv rv-empty m">${T.empty}</li>`}</ol>
+    <div id="rv-results" aria-live="polite"></div>
   </section></div></div>`;
 }
 function paintRating(n){document.querySelectorAll('.rate-in button').forEach(b=>{const k=+b.dataset.n;b.classList.toggle('on',k<=n);b.setAttribute('aria-checked',String(k===rvRating))})}
 function previewRating(n){paintRating(n||rvRating)}
 function setRating(n){rvRating=n;paintRating(n);$('#rv-val').textContent=`${n}점`}
+let reviewEdit=null, reviewPage=1, reviewRows=[], reviewEpoch=0;
+const reviewMovie=id=>Number(/^tmdb-(\d+)$/.exec(String(id))?.[1]||0);
+async function reviewApi(action, id, extra={}){
+  const res=await fetch(TMDB_PROXY.replace(/quick-worker$/,'movie-reviews'),{method:'POST',headers:{'Content-Type':'application/json',apikey:TMDB_PUBLIC_KEY},body:JSON.stringify({action,movie_id:reviewMovie(id),...extra}),signal:AbortSignal.timeout(15000)});
+  const data=await res.json();if(!res.ok||!data.success)throw new Error(data.error||'평론 요청에 실패했습니다.');return data;
+}
+async function loadReviews(id,page=1){
+  const epoch=++reviewEpoch, out=$('#rv-results'), score=$('#rv-score');
+  if(!out||!score)return;
+  if(!reviewMovie(id)){out.textContent='실제 영화 정보가 연결된 영화에서 평론을 남길 수 있습니다.';$('#rv-form').hidden=true;return;}
+  out.textContent='평론을 불러오는 중입니다.';
+  try{
+    const d=await reviewApi('list',id,{page});if(epoch!==reviewEpoch||cur!=='column'||colId!==id||!out.isConnected)return;
+    reviewRows=page===1?d.reviews:[...reviewRows,...d.reviews];reviewPage=page;
+    score.innerHTML=`<div><div class="sub" style="margin-bottom:12px">Rating</div><div class="avg">${d.total?Number(d.average).toFixed(1):'—'}</div><div style="margin-top:10px">${starsHTML(Number(d.average),16)}</div><div class="m" style="margin-top:6px">평론 ${d.total}개</div></div><div class="dist">${[5,4,3,2,1].map(n=>`<div><span>${n}</span><span class="track"><i style="width:${d.total?d.distribution[n]/d.total*100:0}%"></i></span><span>${d.distribution[n]}</span></div>`).join('')}</div>`;
+    out.innerHTML=`<div class="sub">평론 · ${d.total}</div><ol class="rv-list">${reviewRows.length?reviewRows.map((r,i)=>`<li class="rv"><div class="rv-head"><span class="rv-name">${esc(r.author_name)}</span>${starsHTML(+r.rating,15)}<span class="m">${fmtDate(r.created_at)}</span><button type="button" class="ghost" data-review="${i}" aria-label="평론 수정 또는 삭제">···</button></div><p class="rv-body">${esc(r.body)}</p></li>`).join(''):'<li class="rv rv-empty m">아직 남겨진 평론이 없습니다. 첫 번째 평론을 남겨 주세요.</li>'}</ol>${d.has_more?'<button type="button" class="ghost" id="rv-more">더 보기</button>':''}`;
+    out.querySelectorAll('[data-review]').forEach(b=>b.onclick=()=>reviewMenu(reviewRows[Number(b.dataset.review)],id));
+    const more=$('#rv-more');if(more)more.onclick=()=>loadReviews(id,reviewPage+1);
+  }catch(e){if(epoch===reviewEpoch&&out.isConnected){out.textContent='평론을 불러오지 못했습니다. ';const b=document.createElement('button');b.className='ghost';b.textContent='다시 시도';b.onclick=()=>loadReviews(id,page);out.append(b);}}
+}
+function cancelReviewEdit(){reviewEdit=null;$('#rv-form').reset();rvRating=0;paintRating(0);$('#rv-val').textContent='별점을 선택하세요';$('#rv-form button[type=submit]').textContent='평론 등록';$('#rv-cancel').hidden=true;$('#rv-msg').textContent='등록된 평론은 모든 관객과 공유됩니다.';}
+function reviewDialog(markup){
+ const d=document.createElement('dialog');d.style.cssText='position:fixed;inset:0;margin:auto;width:min(380px,calc(100vw - 32px));max-width:calc(100vw - 32px);max-height:calc(100dvh - 32px);height:fit-content;box-sizing:border-box;overflow:auto;background:#151515;color:#eee;border:1px solid #555;padding:28px;text-align:center';d.innerHTML=markup;document.body.append(d);d.addEventListener('close',()=>d.remove());return d;
+}
+function reviewMenu(r,id){
+ const d=reviewDialog('<form method="dialog"><p style="margin:0 0 22px">평론 관리</p><div style="display:flex;gap:8px;justify-content:center"><button value="edit">수정</button><button value="delete">삭제</button><button value="cancel">취소</button></div></form>');d.addEventListener('close',()=>{if(cur!=='column'||colId!==id)return;if(d.returnValue==='edit')reviewPassword(r,id,false);else if(d.returnValue==='delete')reviewPassword(r,id,true);});d.showModal();
+}
+function reviewPassword(r,id,deleting){
+ const d=reviewDialog(`<form><p style="margin:0 0 18px">${deleting?'평론을 삭제하시겠습니까?':'평론 수정 · 비밀번호 확인'}</p><input style="width:100%;box-sizing:border-box;padding:12px;background:#202020;color:#eee;border:1px solid #555" type="password" required minlength="6" maxlength="128" placeholder="작성 비밀번호" autocomplete="off"><p role="status" style="margin:12px 0;color:#e9a16a;min-height:1em"></p><div style="display:flex;gap:8px;justify-content:center"><button type="submit">${deleting?'삭제':'확인'}</button><button type="button">취소</button></div></form>`);
+ const f=d.querySelector('form');f.querySelector('[type=button]').onclick=()=>d.close();f.onsubmit=async e=>{e.preventDefault();const b=f.querySelector('[type=submit]'),password=f.querySelector('input').value;b.disabled=true;try{await reviewApi(deleting?'delete':'verify',id,{review_id:r.id,password});if(!d.open)return;d.close();if(cur!=='column'||colId!==id)return;if(deleting){if(reviewEdit===r.id)cancelReviewEdit();loadReviews(id);}else{reviewEdit=r.id;$('#rv-name').value=r.author_name;$('#rv-body').value=r.body;$('#rv-password').value=password;setRating(r.rating);$('#rv-form button[type=submit]').textContent='평론 수정';$('#rv-cancel').hidden=false;$('#rv-msg').textContent='비밀번호가 확인되었습니다. 평론을 수정해 주세요.';$('#rv-form').scrollIntoView({behavior:'smooth'});}}catch(e){f.querySelector('[role=status]').textContent=e.message;b.disabled=false;}};d.showModal();
+}
 async function saveReview(ev){
-  ev.preventDefault();
-  const f=filmById[colId],msg=$('#rv-msg'),name=$('#rv-name').value.trim(),body=$('#rv-body').value.trim();
-  if(!name||!body||!rvRating){msg.textContent='이름, 별점, 평론을 모두 입력해 주세요.';msg.className='msg err';return}
-  msg.textContent='등록 중…';msg.className='msg';
-  if(DEMO||f.temp||f.localOnly){REVIEWS.unshift({id:'local-'+Date.now(),film_id:f.id,author_name:name,rating:rvRating,body,created_at:new Date().toISOString(),local:true});saveLocal()}
-  else{
-    const{data,error}=await sb.from('film_reviews').insert({film_id:f.id,author_name:name,rating:rvRating,body}).select().single();
-    if(error){msg.textContent='평론을 저장하지 못했습니다: '+error.message+(MISSING.has('film_reviews')?' — Supabase에 film_reviews 테이블이 있는지 확인해 주세요.':'');msg.className='msg err';return}
-    REVIEWS.unshift(data);
-  }
-  rvRating=0;render();
+ ev.preventDefault();const id=colId,form=ev.currentTarget,msg=$('#rv-msg'),button=form.querySelector('[type=submit]');const name=$('#rv-name').value.trim(),body=$('#rv-body').value.trim(),password=$('#rv-password').value;
+ if(!reviewMovie(id)||!name||!body||!rvRating||password.length<6){msg.textContent='이름, 별점, 평론, 비밀번호(6자 이상)를 확인해 주세요.';return;}
+ button.disabled=true;msg.textContent='저장 중…';try{await reviewApi(reviewEdit?'update':'create',id,{author_name:name,body,rating:rvRating,password,...(reviewEdit?{review_id:reviewEdit}:{})});if(form.isConnected&&colId===id){cancelReviewEdit();msg.textContent='평론이 저장되었습니다.';loadReviews(id);}}catch(e){if(form.isConnected)msg.textContent=e.message;}finally{button.disabled=false;}
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -1230,7 +1246,7 @@ function render(){
   if(!home)document.body.classList.remove('intro');
   app.hidden=home;stage.hidden=!home;
   if(home){app.innerHTML='';homeShow()}else app.innerHTML=view(cur);
-  if(cur==='column'&&filmById[colId])loadStills(colId);
+  if(cur==='column'&&filmById[colId]){loadStills(colId);reviewEdit=null;reviewRows=[];rvRating=0;loadReviews(colId);}
   const navOn=cur==='letter'?'films':cur==='post'?'lobby':cur==='column'?'':cur;
   document.querySelectorAll('nav li').forEach(l=>l.classList.toggle('on',l.dataset.r===navOn));
   $('#demo-badge').hidden=false;
